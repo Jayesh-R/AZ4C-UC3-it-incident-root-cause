@@ -1,0 +1,14 @@
+{
+  "case_id": "UC3-T01",
+  "decision": "escalate",
+  "reason_code": [
+    "EXTERNAL_PROVIDER"
+  ],
+  "amount": null,
+  "must_cite": [
+    "ALR-0109"
+  ],
+  "needs_human": false,
+  "root_cause_service": "notification-service",
+  "root_cause_ref": "TextRelay SMS gateway"
+}
