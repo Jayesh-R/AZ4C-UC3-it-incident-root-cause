@@ -1,5 +1,5 @@
 {
-  "cases": 10,
+  "cases": 18,
   "score": 100.0,
   "per_case": [
     {
@@ -40,6 +40,38 @@
     },
     {
       "case_id": "UC3-T10",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T11",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T12",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T13",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T14",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T15",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T16",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T17",
+      "score": 1.0
+    },
+    {
+      "case_id": "UC3-T18",
       "score": 1.0
     }
   ]

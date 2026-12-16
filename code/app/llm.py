@@ -1,11 +1,13 @@
 """The only place that calls a model: retries, rate-limit waits, fallback, answer checks and the call log.
 
-Groq is used first. If it stays unavailable for a call, the same call goes to Gemini.
+Each call tries the role's Groq model, then two Gemini models. A busy model is left alone for a
+minute. If every model is busy, the call waits and tries them again before it gives up.
 
 Every attempt, failed ones included, becomes one line in out/traces/<trace_id>.jsonl.
 """
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,9 @@ import jsonschema
 from groq.types.chat import ChatCompletion
 
 TRACE_DIR = Path(__file__).resolve().parent.parent / "out" / "traces"
-MAX_ATTEMPTS = 4         # tries per call, not counting rate-limit waits
+MAX_ATTEMPTS = 3         # tries per model before the next one, not counting rate-limit waits
+REST_S = 60              # how long a busy model is skipped
+LATE_WAITS = (15, 30)    # when every model is busy: wait, then try each once more
 MAX_RATE_WAITS = 8       # rate-limit waits per call; on a free plan several in a row are normal
 MAX_WAIT_S = 65          # the per-minute limit clears within this; a longer wait means the daily limit
 MAX_CORRECTIONS = 2
@@ -38,6 +42,10 @@ class ModelUnavailable(ModelError):
     """This model can't answer now, but another one might."""
 
 
+class ModelBusy(ModelUnavailable):
+    """Server errors or timeouts that may clear up with time."""
+
+
 class BudgetSpent(ModelError):
     """The run reached MAX_REQUESTS or MAX_RUN_S. No other model is tried."""
 
@@ -51,6 +59,12 @@ def model_for(role):
     if role == "orchestrator":
         return os.environ.get("ORCHESTRATOR_MODEL") or "openai/gpt-oss-120b"
     return os.environ.get("SPECIALIST_MODEL") or "openai/gpt-oss-20b"
+
+
+def gemini_models():
+    """The fallbacks in order. One can be overloaded while the other still answers."""
+    return list(dict.fromkeys([os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite",
+                               os.environ.get("GEMINI_BACKUP_MODEL") or "gemini-3.1-flash-lite"]))
 
 
 def _gemini_client():
@@ -74,7 +88,8 @@ class ModelClient:
         # because they would not appear in the log.
         self._client = client or groq.Groq(max_retries=0, timeout=60)
         self._gemini = gemini or (None if client else _gemini_client())
-        self._used_up = set()  # models whose daily limit ran out during this run
+        self._used_up = set()  # models that can't answer again in this run, such as at the daily limit
+        self._rest_until = {}  # busy models and when to try them again
 
     def chat(self, agent, messages, tools=None, schema=None):
         """One model reply. `schema` asks for JSON in that shape and can't be combined with `tools`."""
@@ -85,19 +100,33 @@ class ModelClient:
             request["response_format"] = {
                 "type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
 
-        model = model_for(agent)
-        if model in self._used_up and not self._gemini:
-            raise ModelUnavailable(f"{model} is out of quota")
-        if model not in self._used_up:
-            try:
-                return self._attempt(agent, {**request, "model": model}, self._ask_groq)
-            except ModelUnavailable:
-                if not self._gemini:
-                    raise
-        fallback = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-        if fallback in self._used_up:
-            raise ModelUnavailable(f"{model} and {fallback} are both out of quota")
-        return self._attempt(agent, {**request, "model": fallback}, self._ask_gemini)
+        routes = [(model_for(agent), self._ask_groq)]
+        if self._gemini:
+            routes += [(model, self._ask_gemini) for model in gemini_models()]
+        error = ModelUnavailable("every model is out of quota")
+        for wait in (0, *LATE_WAITS):
+            if wait:
+                self._check_budget(wait)
+                self._sleep(wait)
+            busy = []
+            for model, ask in routes:
+                if model in self._used_up:
+                    continue
+                if not wait and self._clock() < self._rest_until.get(model, 0):
+                    busy.append((model, ask))
+                    continue
+                try:
+                    return self._attempt(agent, {**request, "model": model}, ask, 1 if wait else MAX_ATTEMPTS)
+                except ModelBusy as problem:
+                    error = problem
+                    self._rest_until[model] = self._clock() + REST_S
+                    busy.append((model, ask))
+                except ModelUnavailable as problem:
+                    error = problem
+            routes = busy  # waiting only helps the busy ones
+            if not routes:
+                break
+        raise error
 
     def _ask_groq(self, request):
         messages = [_with_signatures(m, None) for m in request["messages"]]
@@ -114,7 +143,7 @@ class ModelClient:
         if self._clock() - self._started + wait > MAX_RUN_S:
             raise BudgetSpent(f"stopped because the run would take more than {MAX_RUN_S} seconds")
 
-    def _attempt(self, agent, request, ask):
+    def _attempt(self, agent, request, ask, tries):
         """Call one model until it answers, the retries run out, or a retry can't help."""
         failures = rate_waits = 0
         while True:
@@ -129,21 +158,22 @@ class ModelClient:
                 if not getattr(reply, "choices", None) or not reply.choices[0].message:
                     raise UnusableReply
             except (groq.APIError, UnusableReply, json.JSONDecodeError) as error:
-                if isinstance(error, groq.RateLimitError):
+                rate_limited = isinstance(error, groq.RateLimitError)
+                if rate_limited:
                     self._requests -= 1
+                told = _told_wait(error) if rate_limited else None
+                if told is not None:
                     rate_waits += 1
-                    used_up, wait = rate_waits > MAX_RATE_WAITS, _retry_wait(error, rate_waits)
+                    wait = told if told <= MAX_WAIT_S else None
+                    give_up = rate_waits > MAX_RATE_WAITS
                 else:
                     failures += 1
-                    used_up, wait = failures >= MAX_ATTEMPTS, _retry_wait(error, failures)
+                    wait = _retry_wait(error, failures)
+                    give_up = failures >= tries
                 self._log(agent, request, attempt, started, error=_describe(error), retry_in_s=wait,
                           **_failed_output(error))
-                if wait is None or used_up:
-                    rate_limited = isinstance(error, groq.RateLimitError)
-                    if rate_limited and wait is None:
-                        self._used_up.add(request["model"])
-                    kind = ModelUnavailable if rate_limited or wait is not None else ModelError
-                    raise kind(f"{request['model']} failed: {_describe(error)}") from error
+                if wait is None or give_up:
+                    raise self._give_up(request["model"], error, wait, told) from error
                 self._check_budget(wait)
                 self._sleep(wait)
                 continue
@@ -155,6 +185,17 @@ class ModelClient:
                       tokens_out=reply.usage.completion_tokens if reply.usage else None,
                       requests_left=requests_left)
             return choice.message
+
+    def _give_up(self, model, error, wait, told):
+        """The exception that says what to try next: another model, the same one later, or nothing."""
+        status = getattr(error, "status_code", None)
+        if wait is None:
+            if status in (404, 429):  # no such model, or the daily limit
+                self._used_up.add(model)
+            kind = ModelUnavailable if status in (404, 413, 429) else ModelError  # 413: too large for this model
+        else:
+            kind = ModelUnavailable if told is not None or _error_code(error) in BAD_OUTPUT_CODES else ModelBusy
+        return kind(f"{model} failed: {_describe(error)}")
 
     def ask_json(self, agent, messages, schema, check=None):
         """A JSON answer that fits `schema` and passes `check`, which returns a problem or None.
@@ -225,20 +266,26 @@ def _describe(error):
     return " ".join(str(p) for p in parts if p)
 
 
+def _told_wait(error):
+    """Seconds a rate-limit reply asks us to wait, infinity at a daily limit, or None if it doesn't say."""
+    text = error.response.text
+    if "PerDay" in text:  # Gemini names the limit, and its suggested delay would be too short
+        return float("inf")
+    # Groq uses the header, Gemini a field in the body.
+    delay = error.response.headers.get("retry-after") or re.search(r'"retryDelay":\s*"([\d.]+)s"', text)
+    try:
+        return float(delay[1] if isinstance(delay, re.Match) else delay) + 1
+    except (TypeError, ValueError):
+        return None
+
+
 def _retry_wait(error, count):
     """Seconds to wait before trying again, or None when a retry can't help."""
-    backoff = 2 ** count
-    if isinstance(error, groq.RateLimitError):
-        try:
-            wait = float(error.response.headers["retry-after"]) + 1
-        except (KeyError, ValueError):
-            wait = backoff
-        return wait if wait <= MAX_WAIT_S else None
-    if isinstance(error, (groq.APIConnectionError, UnusableReply, json.JSONDecodeError)):  # includes timeouts
-        return backoff
-    if isinstance(error, groq.APIStatusError):
-        if error.status_code >= 500:
-            return backoff
-        if _error_code(error) in BAD_OUTPUT_CODES:
-            return 0
+    if _error_code(error) in BAD_OUTPUT_CODES:
+        return 0
+    # Timeouts are connection errors. A 429 gets here only when it doesn't say how long to wait.
+    if isinstance(error, (groq.APIConnectionError, groq.RateLimitError, UnusableReply, json.JSONDecodeError)):
+        return 2 ** count
+    if isinstance(error, groq.APIStatusError) and error.status_code >= 500:
+        return 2 ** count
     return None

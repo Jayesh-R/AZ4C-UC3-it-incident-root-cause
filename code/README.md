@@ -2,7 +2,7 @@
 
 Takes one alert, finds the most likely cause with evidence, proposes one allowed fix and opens a ticket. An orchestrator agent picks from four specialist agents, so different alerts get different teams.
 
-**Score:** 100% on the 5 samples and on 10 harder cases of our own. [Tests and score](#tests-and-score) explains what that number does and doesn't show.
+**Score:** 100% on the 5 samples and on 18 harder cases of our own. [Tests and score](#tests-and-score) explains what that number does and doesn't show.
 
 ## Set up and run
 
@@ -66,7 +66,8 @@ See the [diagram](docs/architecture.md).
 | ALR-0121, metrics missing | Telemetry | `escalate` |
 | ALR-0109, SMS provider down | Telemetry, Provider | `escalate` |
 | ALR-0117, bad deployment | Telemetry, Change | `rollback` |
-| ALR-0105, memory leak | Telemetry, Provider, Change, Capacity | `restart` |
+| ALR-0105, memory leak | Telemetry, Capacity, Provider | `restart` |
+| ALR-0148, no cause found | Telemetry, Provider, Change, Capacity | `escalate` |
 
 **How answers are checked.**
 
@@ -102,16 +103,19 @@ Before the first turn, code looks up the alert, its direct and indirect dependen
 | Orchestrator | `openai/gpt-oss-120b` on Groq | Planning and the final decision need the stronger model |
 | Specialists | `openai/gpt-oss-20b` on Groq | Small, fast, and has its own rate limit |
 | Fallback for both | `gemini-3.5-flash-lite` | Separate provider and quota |
+| Second fallback | `gemini-3.1-flash-lite` | One Gemini model can be overloaded while another still answers |
 
-`ORCHESTRATOR_MODEL`, `SPECIALIST_MODEL` and `GEMINI_MODEL` in `.env` change them. The graph uses LangGraph.
+`ORCHESTRATOR_MODEL`, `SPECIALIST_MODEL`, `GEMINI_MODEL` and `GEMINI_BACKUP_MODEL` in `.env` change them. The graph uses LangGraph.
 
 ## Failure handling
 
 | Problem | What happens |
 | --- | --- |
 | Per-minute rate limit | Waits as long as the provider asks, up to 8 times per call |
-| Daily limit, or repeated errors | The call goes to Gemini |
-| Server error, timeout or malformed tool call | Up to 4 tries |
+| Server error, timeout or malformed tool call | Up to 3 tries on that model, then the next one |
+| Daily limit, or a request too large for the model | The next model, at once |
+| A model is still busy after its tries | It is skipped for a minute |
+| Every model is busy | Waits 15 and then 30 seconds, trying each busy model once more after each wait |
 | Wrong or unreadable answer | Sent back with the reason; twice at most for the orchestrator, and within 6 turns for a specialist |
 | A reply with no usable content | Counts as a failed try and is repeated |
 | A specialist gets its data but can't write a valid finding | The data is kept and the run goes on |
@@ -125,7 +129,7 @@ A run that ends for a technical reason also says `INSUFFICIENT_EVIDENCE`, becaus
 
 ## Tests and score
 
-Our 18 cases are in `tests/cases/`. None is a sample. T01 to T10 were scored in the eval below; T11 to T18 were added afterwards and have no live score yet. They cover all five decisions and all six reason codes, and each was chosen because a simple approach would get it wrong:
+Our 18 cases are in `tests/cases/`. None is a sample. They cover all five decisions and all six reason codes, and each was chosen because a simple approach would get it wrong:
 
 | Case | Why it is hard |
 | --- | --- |
@@ -152,22 +156,22 @@ Our 18 cases are in `tests/cases/`. None is a sample. T01 to T10 were scored in 
 
 `tests/test_scenarios.py` covers situations the remaining alerts don't contain, such as competing causes and an outage two services away. It changes a temporary copy of the data and tests the policy logic, not the models.
 
-| Eval | Score | Time |
-| --- | --- | --- |
-| 5 samples | 100% | 4 min 39 s |
-| Own cases T01 to T10 | 100% | 6 min 21 s |
+| Eval, on the final code | Score | Time | Answered by |
+| --- | --- | --- | --- |
+| 5 samples | 100% | 3 min 31 s | Groq, all 42 calls |
+| Our 18 cases | 100% | 18 min 23 s | Gemini, 179 of 183 calls, because Groq's daily quota had run out |
 
-Both evals were run before the latest fixes to failure handling and the orchestrator's instructions, so they need a rerun.
+What is behind the 100%:
 
-What is behind the 100% on T01 to T10:
-
-- The orchestrator's first decision was accepted in 5 of 10. In 3 it tried to decide before a required check was done. In 2 it had the right decision but left out the affected service. It never proposed a wrong cause or fix.
-- All 31 specialist findings were accepted the first time.
-- Groq's daily quota ran out, so Gemini answered nearly all the specialist calls in both evals.
+- The root-cause service and change were also right in all 23 cases, although the score doesn't count them.
+- The orchestrator's first decision was accepted in 17 of 23. In the other 6 it tried to decide before a required check was done, and the checker sent it back. It never proposed a wrong cause or fix.
+- All 65 specialist findings were accepted the first time.
+- An earlier run of the 18 cases scored 88.9%. T05 and T14 got no answer because Gemini was overloaded while Groq was out of quota. The second fallback and the longer waits came from that. In the final run Gemini returned the same error 39 times and every case finished.
+- The main Groq models have therefore been scored on the 5 samples, but hardly at all on our own cases.
 - We wrote the expected answers for our own cases from the incident policy.
 
 ## Known limits
 
 - The summary is model text. Code checks the IDs in it but not every statement. The timeline and citations come from the data.
-- On free plans a run takes 10 to 75 seconds, partly spent waiting for rate limits.
+- On free plans a run took 14 seconds to about 2 minutes, partly spent waiting for rate limits or busy models.
 - Pausing for approval and running agents at the same time (Parts B and C) are not built.

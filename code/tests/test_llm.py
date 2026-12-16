@@ -5,7 +5,8 @@ import groq
 import httpx
 import pytest
 
-from app.llm import MAX_ATTEMPTS, MAX_CORRECTIONS, MAX_RATE_WAITS, ModelClient, ModelError, model_for
+from app.llm import (LATE_WAITS, MAX_ATTEMPTS, MAX_CORRECTIONS, MAX_RATE_WAITS, REST_S, ModelClient, ModelError,
+                     gemini_models, model_for)
 
 SCHEMA = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"],
           "additionalProperties": False}
@@ -26,7 +27,7 @@ def fail(status, code="x", **headers):
 @pytest.fixture
 def make(tmp_path):
     def build(*responses, gemini=False):
-        queue, sent, waits = list(responses), [], []
+        queue, sent, waits, now = list(responses), [], [], [0.0]
 
         def handle(request):
             sent.append({**json.loads(request.content), "path": request.url.path})
@@ -35,9 +36,15 @@ def make(tmp_path):
                 raise item
             return item
 
+        def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+
         sdk = groq.Groq(api_key="test", base_url="http://test", max_retries=0,
                         http_client=httpx.Client(transport=httpx.MockTransport(handle)))
-        client = ModelClient("t1", trace_dir=tmp_path, client=sdk, gemini=sdk if gemini else None, sleep=waits.append)
+        client = ModelClient("t1", trace_dir=tmp_path, client=sdk, gemini=sdk if gemini else None,
+                             sleep=sleep, clock=lambda: now[0])
+        client.now = now
         return client, sent, waits
     return build
 
@@ -132,10 +139,10 @@ def test_bad_key_is_not_retried(make):
 
 
 def test_gives_up_after_the_limit(make):
-    client, sent, _ = make(*[fail(503) for _ in range(MAX_ATTEMPTS)])
-    with pytest.raises(ModelError):
+    client, sent, waits = make(*[fail(503) for _ in range(MAX_ATTEMPTS + len(LATE_WAITS))])
+    with pytest.raises(ModelError, match="503"):
         client.chat("telemetry", ASK)
-    assert len(sent) == MAX_ATTEMPTS
+    assert len(sent) == MAX_ATTEMPTS + len(LATE_WAITS) and waits == [2, 4, *LATE_WAITS]
 
 
 def test_wrong_answers_go_back_with_the_reason(make):
@@ -175,11 +182,83 @@ def test_daily_limit_moves_the_run_to_gemini(make):
     assert waits == [] and [e["model"][:6] for e in log(client)] == ["openai", "gemini", "gemini"]
 
 
-def test_repeated_errors_use_gemini_for_that_call_only(make):
-    client, sent, _ = make(*[fail(503) for _ in range(MAX_ATTEMPTS)], ok("a"), ok("b"), gemini=True)
+def models(sent):
+    return [s["model"] for s in sent]
+
+
+def busy(tries=MAX_ATTEMPTS):
+    return [fail(503) for _ in range(tries)]
+
+
+def daily_limit():
+    return fail(429, **{"retry-after": "3000"})
+
+
+def test_a_busy_model_rests_before_it_is_asked_again(make):
+    client, sent, _ = make(*busy(), ok(), ok(), ok(), gemini=True)
+    first, second = model_for("change"), gemini_models()[0]
     client.chat("change", ASK)
     client.chat("change", ASK)
-    assert [s["path"].startswith("/v1beta") for s in sent[-2:]] == [True, False]
+    assert models(sent) == [first] * MAX_ATTEMPTS + [second, second]
+    client.now[0] += REST_S
+    client.chat("change", ASK)
+    assert models(sent)[-1] == first
+
+
+def test_second_gemini_model_answers_when_the_first_is_busy(make):
+    client, sent, waits = make(daily_limit(), *busy(), ok("a"), gemini=True)
+    assert client.chat("change", ASK).content == "a"
+    assert models(sent)[-1] == gemini_models()[1] and waits == [2, 4]
+
+
+def test_call_survives_every_model_being_busy_for_a_while(make):
+    """What ended cases T05 and T14: Groq at its daily limit while Gemini kept answering 503."""
+    client, sent, waits = make(daily_limit(), *busy(), *busy(), *busy(2), ok("a"), gemini=True)
+    assert client.chat("change", ASK).content == "a"
+    assert waits == [2, 4, 2, 4, *LATE_WAITS]
+    assert models(sent).count(model_for("change")) == 1  # waiting can't help a daily limit
+
+
+def test_no_waiting_when_every_model_is_at_its_daily_limit(make):
+    client, sent, waits = make(daily_limit(), daily_limit(), daily_limit(), gemini=True)
+    for _ in range(2):
+        with pytest.raises(ModelError):
+            client.chat("change", ASK)
+    assert len(sent) == 3 and waits == []
+
+
+@pytest.mark.parametrize("status, asked_again", [(413, True), (404, False)], ids=["too large", "no such model"])
+def test_a_request_one_model_cannot_take_goes_to_the_next(make, status, asked_again):
+    client, sent, waits = make(fail(status), ok("a"), *([fail(status)] if asked_again else []), ok("b"), gemini=True)
+    assert [client.chat("change", ASK).content for _ in range(2)] == ["a", "b"]
+    assert models(sent).count(model_for("change")) == (2 if asked_again else 1) and waits == []
+
+
+def gemini_limit(quota, delay="20s"):
+    return httpx.Response(429, json=[{"error": {"code": 429, "message": "m", "details": [
+        {"violations": [{"quotaId": quota}]}, {"retryDelay": delay}]}}])
+
+
+def test_gemini_rate_limits_are_read_from_the_reply(make):
+    client, sent, waits = make(daily_limit(), gemini_limit("RequestsPerMinutePerModel"), ok("a"),
+                               gemini_limit("RequestsPerDayPerModel"), ok("b"), gemini=True)
+    assert [client.chat("change", ASK).content for _ in range(2)] == ["a", "b"]
+    assert waits == [21]  # the daily limit moves on at once
+    assert models(sent)[1:] == [gemini_models()[0]] * 3 + [gemini_models()[1]]
+
+
+def test_rate_limit_without_a_time_is_not_taken_for_the_daily_limit(make):
+    client, sent, _ = make(*[fail(429) for _ in range(MAX_ATTEMPTS)], ok("a"), ok("b"), gemini=True)
+    client.chat("change", ASK)
+    client.now[0] += REST_S
+    client.chat("change", ASK)
+    assert models(sent)[-1] == model_for("change")
+
+
+def test_the_same_fallback_twice_counts_once(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "x")
+    monkeypatch.setenv("GEMINI_BACKUP_MODEL", "x")
+    assert gemini_models() == ["x"]
 
 
 def test_bad_key_does_not_fall_back(make):
