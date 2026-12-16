@@ -3,7 +3,7 @@
 ## Tools
 
 - **Claude Code** (Claude Opus 5.5, in VS Code) for planning, code, tests and documents.
-- TODO: list any other AI tools you used, or delete this line.
+- I used **OpenAI Codex** to set up Python and check that both API keys worked. Codex wrote the first versions of `tools.py` and `evidence.py` and the initial tests. Later, I used it to go through the results and understand how the orchestrator picked each agent.
 
 ## What Claude Code did
 
@@ -24,9 +24,6 @@
 
 ## What I checked or changed myself
 
-TODO, in your own words. For example:
-
-- how the first version of `tools.py` and `evidence.py` was written
-- which runs you did yourself and what you compared
-- which expected answers you checked by hand against the policy and the data
-- anything you changed or decided against
+- When I ran `ALR-0131` myself, the investigation got stuck. I asked for help figuring out why.
+- I ran the five samples and all 18 of my own test cases. Two of my cases failed the first time. After the changes to how the app switches models, I ran all 18 again and they passed.
+- I also asked for a code review to check whether any answers were hard-coded.
