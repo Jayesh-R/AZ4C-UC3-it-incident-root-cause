@@ -1,4 +1,4 @@
-# IT incident root-cause desk (use case 3, Part A)
+# IT incident root-cause desk (use case 3)
 
 Takes one alert, finds the most likely cause with evidence, proposes one allowed fix and opens a ticket. An orchestrator agent picks from four specialist agents, so different alerts get different teams.
 
@@ -6,44 +6,101 @@ Takes one alert, finds the most likely cause with evidence, proposes one allowed
 
 ## Set up and run
 
-You need Python 3.12 and a Groq API key. A Gemini API key is optional but recommended, because it takes over when Groq's free quota runs out.
+### 1. What you need
 
-macOS or Linux:
+- **Python 3.12** and Git
+- **A Groq API key**, free from [console.groq.com](https://console.groq.com) (API Keys, then Create API Key)
+- **A Gemini API key**, free from [aistudio.google.com](https://aistudio.google.com) (Get API key). Optional but recommended: it takes over when Groq's free quota runs out.
 
-```
-cd code
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-```
+The data comes with the repository. There is no database, server or Docker image to set up.
+
+### 2. Install
 
 Windows PowerShell:
 
-```
-cd code
+```powershell
+git clone https://github.com/Jayesh-R/AZ4C-UC3-it-incident-root-cause.git
+cd AZ4C-UC3-it-incident-root-cause\code
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Put your keys in `.env`, then run these from `code/`:
+macOS or Linux:
 
-| Command | What it does |
-| --- | --- |
-| `python -m app run --case ../samples/UC3-S01.json --out out/UC3-S01.json` | Runs one case, printing each step |
-| `python -m app eval --cases ../samples` | Runs a folder of cases and prints the score |
-| `python -m app eval --cases tests/cases` | The same for our cases, and writes `tests/score.json` |
-| `python -m pytest -q` | Offline tests; no key or quota needed |
+```bash
+git clone https://github.com/Jayesh-R/AZ4C-UC3-it-incident-root-cause.git
+cd AZ4C-UC3-it-incident-root-cause/code
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+```
 
-Add `--auto-approve` to `run` to approve a fix that needs a person. `eval` always does this. Data is read from the repository root unless `DATA_DIR` points elsewhere.
+### 3. Add your keys
+
+Open `code/.env` and fill in these two lines. Leave the other settings as they are.
+
+```
+GROQ_API_KEY=your Groq key
+GEMINI_API_KEY=your Gemini key
+```
+
+### 4. Check the install
+
+```
+python -m pytest -q
+```
+
+This needs no key and uses no quota. It should end with `246 passed`.
+
+### 5. Run one alert
+
+```
+python -m app run --case ../samples/UC3-S01.json --out out/UC3-S01.json
+```
+
+It prints each specialist the orchestrator picks and why. For this case the last two lines should look like this:
+
+```
+saved ticket INC-UC3-S01-... (awaiting_approval)
+rollback / DEPLOY_REGRESSION -> out/UC3-S01.json
+```
 
 Each run writes three things:
 
 - the result file named in `--out`
 - a ticket in `../mock_system/itsm_incidents.jsonl`, and the fix in `ops_actions.jsonl` if it may run
 - a log of every model call in `out/traces/<trace_id>.jsonl`
+
+### All commands
+
+Run these from `code/` with the virtual environment active.
+
+| Command | What it does |
+| --- | --- |
+| `python -m app run --case <case.json> --out <result.json>` | Runs one case |
+| `python -m app run ... --auto-approve` | The same, and approves a fix that needs a person |
+| `python -m app eval --cases ../samples` | Runs the 5 samples and prints the score (about 40 model calls) |
+| `python -m app eval --cases tests/cases` | Runs our 18 cases and writes `tests/score.json` (about 180 model calls) |
+| `python -m pytest -q` | Offline tests |
+
+`eval` always approves. To use another copy of the data pack, set `DATA_DIR` to the folder that holds its `data/` and `docs/`:
+
+- macOS or Linux: `DATA_DIR=/path/to/pack python -m app run ...`
+- PowerShell: `$env:DATA_DIR = "C:\path\to\pack"`, then the command
+
+### If something goes wrong
+
+| What you see | What to do |
+| --- | --- |
+| PowerShell says running scripts is disabled | Run `Set-ExecutionPolicy -Scope Process Bypass`, then activate again |
+| `GROQ_API_KEY is not set` | Add the key to `code/.env`, not `.env.example` |
+| `No module named app` | Run the command from the `code/` folder |
+| `No data pack at ...` | Correct `DATA_DIR`, or remove it to use the data in this repository |
+| A run pauses | It is waiting for a free-plan rate limit and continues by itself |
+| `The diagnosis did not finish` | The model services were unavailable or out of quota. Try again later. |
 
 ## Design
 
@@ -77,7 +134,7 @@ See the [diagram](docs/architecture.md).
 
 When a complete decision is wrong, the checker says what the policy requires, so it contributes to the score as well as guarding it.
 
-**Approval.** Part A has no approval pause. A rollback, config revert or restart is saved as a ticket with status `awaiting_approval`, and the fix is logged only with `--auto-approve`.
+**Approval.** The app doesn't pause for approval. A rollback, config revert or restart is saved as a ticket with status `awaiting_approval`, and the fix is logged only with `--auto-approve`.
 
 ## Tools
 
@@ -174,4 +231,4 @@ What is behind the 100%:
 
 - The summary is model text. Code checks the IDs in it but not every statement. The timeline and citations come from the data.
 - On free plans a run took 14 seconds to about 2 minutes, partly spent waiting for rate limits or busy models.
-- Pausing for approval and running agents at the same time (Parts B and C) are not built.
+- The app doesn't pause for approval, and specialists run one at a time.
